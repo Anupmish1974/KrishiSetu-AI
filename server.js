@@ -12,6 +12,7 @@ try { // tiny .env loader (no dotenv needed)
 
 const PORT = process.env.PORT || 8080;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS || "gemini-3.5-flash").split(",").map(x => x.trim()).filter(Boolean);
 const GEMINI_BASE = process.env.GEMINI_BASE || "https://generativelanguage.googleapis.com";
 const DG_BASE = process.env.DATA_GOV_BASE || "https://api.data.gov.in";
 const DG_RESOURCE = "9ef84268-d588-465a-a308-a864a43d0070"; // Current daily price of commodities (AGMARKNET)
@@ -89,11 +90,34 @@ function demoAnalysis(lang) {
 }
 
 // Gemini 2.x and 3.x need slightly different settings: 3.x keeps default temperature and has its own thinking control.
-function genConfig() {
-  const g3 = /gemini-3/.test(GEMINI_MODEL);
+function genConfig(model = GEMINI_MODEL) {
+  const g3 = /gemini-3/.test(model);
   const c = { maxOutputTokens: g3 ? 4096 : 2048, responseMimeType: "application/json", responseSchema: SCHEMA };
   if (!g3) { c.temperature = 0.2; c.thinkingConfig = { thinkingBudget: 0 }; }
   return c;
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Google sometimes answers "high demand" (503/429). Retry the main model, then try fallback models.
+async function callGemini(parts) {
+  const plan = [[GEMINI_MODEL, 3], ...GEMINI_FALLBACKS.filter(m => m !== GEMINI_MODEL).map(m => [m, 1])];
+  let last = null;
+  for (const [model, tries] of plan) {
+    for (let i = 0; i < tries; i++) {
+      try {
+        const r = await timeoutFetch(`${GEMINI_BASE}/v1beta/models/${model}:generateContent`, {
+          method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": geminiKey() },
+          body: JSON.stringify({ contents: [{ parts }], generationConfig: genConfig(model) })
+        }, 30000);
+        const data = await r.json().catch(() => ({}));
+        if (r.ok) return { ok: true, data, model };
+        last = { ok: false, status: r.status, message: data.error?.message || String(r.status) };
+        if (![429, 500, 502, 503, 504].includes(r.status)) break; // not temporary: try next model, no retry
+        await sleep(1200 * (i + 1));
+      } catch (e) { last = { ok: false, status: 0, message: e.name === "AbortError" ? "timeout" : e.message }; await sleep(800); }
+    }
+  }
+  return last || { ok: false, status: 0, message: "no model available" };
 }
 
 async function analyze(req, res) {
@@ -122,12 +146,9 @@ Crop chosen by farmer: ${crop || "not given"}. Farmer's description: ${symptoms 
   const parts = [{ text: prompt }];
   if (hasImg) parts.push({ inlineData: { mimeType: body.mimeType, data: body.image } });
   try {
-    const r = await timeoutFetch(`${GEMINI_BASE}/v1beta/models/${GEMINI_MODEL}:generateContent`, {
-      method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": geminiKey() },
-      body: JSON.stringify({ contents: [{ parts }], generationConfig: genConfig() })
-    });
-    const data = await r.json();
-    if (!r.ok) return send(res, 502, { error: (lang === "en" ? "AI service error: " : "AI सेवा में दिक्कत: ") + (data.error?.message || r.status) });
+    const g = await callGemini(parts);
+    if (!g.ok) return send(res, 502, { error: g.status === 503 || g.status === 429 || g.status === 0 ? (lang === "en" ? "The AI service is very busy right now. Please try again in a minute." : "AI सेवा पर अभी बहुत भीड़ है। एक मिनट बाद फिर कोशिश करें।") : (lang === "en" ? "AI service error: " : "AI सेवा में दिक्कत: ") + g.message });
+    const data = g.data, usedModel = g.model;
     const text = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("").trim();
     let j; try { j = JSON.parse(text); } catch { return send(res, 502, { error: lang === "en" ? "AI returned an unreadable answer. Try again." : "AI का जवाब पढ़ा नहीं जा सका। फिर कोशिश करें।" }); }
     const steps = guard(j.safe_steps), extra = guard(j.extra_info_needed), obs = guard(j.observations);
@@ -136,7 +157,7 @@ Crop chosen by farmer: ${crop || "not given"}. Farmer's description: ${symptoms 
     return send(res, 200, {
       demo: false, crop_seen: String(j.crop_seen || "").slice(0, 80), image_quality: j.image_quality || (hasImg ? "fair" : "no_image"), severity: sev,
       summary: String(j.summary || "").slice(0, 600), observations: obs.out, possible_causes: causes, safe_steps: steps.out, extra_info_needed: extra.out,
-      need_expert: sev !== "low" || !!j.need_expert, guardrail: { removed: steps.removed + extra.removed + obs.removed }, model: GEMINI_MODEL
+      need_expert: sev !== "low" || !!j.need_expert, guardrail: { removed: steps.removed + extra.removed + obs.removed }, model: usedModel
     });
   } catch (e) { return send(res, 502, { error: (lang === "en" ? "Could not reach the AI service: " : "AI सेवा तक पहुँच नहीं हो सकी: ") + (e.name === "AbortError" ? "timeout" : e.message) }); }
 }
@@ -148,7 +169,8 @@ const num = v => { const n = parseFloat(String(v).replace(/,/g, "")); return Num
 // Last good real answer per search is remembered (memory + best-effort file), so an empty "today" feed
 // still shows the most recent REAL government data, clearly labelled with its date. Never invented.
 const CACHE_FILE = path.join(__dirname, "cache-mandi.json"); let cache = {};
-try { cache = JSON.parse(fs.readFileSync(CACHE_FILE, "utf8")); } catch (_) {}
+try { cache = JSON.parse(fs.readFileSync(path.join(__dirname, "data", "mandi-snapshot.json"), "utf8")); } catch (_) {} // real data captured earlier (npm run snapshot)
+try { cache = { ...cache, ...JSON.parse(fs.readFileSync(CACHE_FILE, "utf8")) }; } catch (_) {}
 const cacheKey = (c, s_, d) => [c, s_, d].map(x => String(x || "").toLowerCase()).join("|");
 function saveCache(k, v) { cache[k] = v; try { fs.writeFileSync(CACHE_FILE, JSON.stringify(cache)); } catch (_) {} }
 
@@ -159,15 +181,7 @@ function demoMandi(commodity, state) {
   return mk.map((m, i) => { const modal = base + ((h * (i + 3)) % 380) - 120; return { market: m, district: m, state: state || "Madhya Pradesh", variety: "Sample", grade: "FAQ", arrival_date: dd, min_price: modal - 140, max_price: modal + 160, modal_price: modal }; });
 }
 
-async function mandi(req, res, url) {
-  const ip = clientIp(req);
-  const commodity = (url.searchParams.get("commodity") || "").trim().slice(0, 60);
-  const state = (url.searchParams.get("state") || "").trim().slice(0, 60);
-  const district = (url.searchParams.get("district") || "").trim().slice(0, 60);
-  if (!commodity) return send(res, 400, { error: "commodity required" });
-  if (!allow(ip, "mandi", 40, 3600e3)) return send(res, 429, { error: "Too many requests. Try again later." });
-  if (!dataKey()) return send(res, 200, { ok: true, demo: true, records: demoMandi(commodity, state), source: "DEMO SAMPLE - not real prices (no data.gov.in key configured)", fetchedAt: new Date().toISOString() });
-
+async function mandiLive(commodity, state, district) {
   // data.gov.in field-name casing differs between resources, and a state filter can come back empty,
   // so try several query shapes, and fall back to commodity-only + filtering here on the server.
   const attempts = [
@@ -191,11 +205,13 @@ async function mandi(req, res, url) {
       tried.push({ shape: at.names[2] + (at.useState ? "+state" : " only"), status: r.status, rows: got.length, total: d.total });
       if (!at.useState) got = got.filter(x => (!state || eq(x.state || x.State, state)) && (!district || eq(x.district || x.District, district)));
       if (got.length) { rows = got; break; }
-    } catch (e) { lastErr = { status: 0, msg: e.name === "AbortError" ? "timeout" : e.message }; tried.push({ shape: at.names[2], error: lastErr.msg }); }
+    } catch (e) { lastErr = { status: 0, msg: e.name === "AbortError" ? "timeout" : [e.message, e.cause?.code].filter(Boolean).join(" ") }; tried.push({ shape: at.names[2], error: lastErr.msg }); }
   }
   if (lastErr && !rows.length) {
+    const hit0 = cache[cacheKey(commodity, state, district)] || cache[cacheKey(commodity, state, "")];
+    if (hit0 && (lastErr.status === 0 || lastErr.status >= 500)) return [200, { ...hit0, cached: true, debug: tried }]; // server cannot reach data.gov.in: show last real data
     const hint = lastErr.status === 401 || lastErr.status === 403 ? "API key अमान्य या निष्क्रिय है।" : lastErr.status === 429 ? "सरकारी API की limit पूरी हो गई।" : "सरकारी डेटा सेवा अभी जवाब नहीं दे रही।";
-    return send(res, 502, { error: `${hint} (HTTP ${lastErr.status}) ${lastErr.msg}`.trim() });
+    return [502, { error: `${hint} (HTTP ${lastErr.status}) ${lastErr.msg}`.trim() }];
   }
   if (!rows.length) { // is the whole feed empty right now, or just this search?
     try {
@@ -203,7 +219,7 @@ async function mandi(req, res, url) {
       const d = await r.json(); tried.push({ shape: "NO FILTER (whole feed)", status: r.status, total: d.total, updated: d.updated_date || d.updated });
     } catch (e) { tried.push({ shape: "NO FILTER", error: e.message }); }
     const hit = cache[cacheKey(commodity, state, district)] || cache[cacheKey(commodity, state, "")];
-    if (hit) return send(res, 200, { ...hit, cached: true, debug: tried });
+    if (hit) return [200, { ...hit, cached: true, debug: tried }];
   }
   const recs = rows.map(r => ({
     market: r.market || r.Market || "", district: r.district || r.District || "", state: r.state || r.State || "", variety: r.variety || r.Variety || "", grade: r.grade || r.Grade || "",
@@ -213,7 +229,19 @@ async function mandi(req, res, url) {
   const fresh = recs.filter(r => latest - parseDate(r.arrival_date) <= 2 * 864e5); // latest date (+ up to 2 days earlier)
   const payload = { ok: true, demo: false, records: fresh.slice(0, 200), latestDate: latest ? new Date(latest).toISOString().slice(0, 10) : null, source: "Government of India - Open Government Data (AGMARKNET via data.gov.in)", debug: tried, fetchedAt: new Date().toISOString() };
   if (payload.records.length) saveCache(cacheKey(commodity, state, district), payload);
-  return send(res, 200, payload);
+  return [200, payload];
+}
+
+async function mandi(req, res, url) {
+  const ip = clientIp(req);
+  const commodity = (url.searchParams.get("commodity") || "").trim().slice(0, 60);
+  const state = (url.searchParams.get("state") || "").trim().slice(0, 60);
+  const district = (url.searchParams.get("district") || "").trim().slice(0, 60);
+  if (!commodity) return send(res, 400, { error: "commodity required" });
+  if (!allow(ip, "mandi", 40, 3600e3)) return send(res, 429, { error: "Too many requests. Try again later." });
+  if (!dataKey()) return send(res, 200, { ok: true, demo: true, records: demoMandi(commodity, state), source: "DEMO SAMPLE - not real prices (no data.gov.in key configured)", fetchedAt: new Date().toISOString() });
+  const [status, payload] = await mandiLive(commodity, state, district);
+  return send(res, status, payload);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -235,4 +263,4 @@ const server = http.createServer(async (req, res) => {
   } catch (e) { send(res, e.status || 500, { error: e.message || "Server error" }); }
 });
 if (require.main === module) server.listen(PORT, () => console.log(`KrishiSetu AI running on http://localhost:${PORT}  | AI: ${geminiKey() ? "ON" : "demo"} | Mandi: ${dataKey() ? "ON" : "demo"}`));
-module.exports = server;
+module.exports = server; module.exports.mandiLive = mandiLive; module.exports.cacheKey = cacheKey;

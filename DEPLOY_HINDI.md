@@ -29,3 +29,15 @@
 
 ## Step 6: Unstop R2 form
 GitHub repo URL + LinkedIn post link + Deployed URL (LINKEDIN_POST.md dekhein). Deadline: 21 Dec, 5 PM.
+
+---
+# Agar Render par mandi "fetch failed" aaye (data.gov.in cloud server ko block kar sakta hai)
+Aapke laptop (India) se data.gov.in chalta hai, par Render ka server bahar hai. Isliye ek baar laptop par asli data ka "snapshot" bana lein:
+1. Laptop par, is folder ke PowerShell mein: `npm.cmd run snapshot` (1-3 minute lagte hain; `.` = data mila, `-` = us waqt data nahi).
+2. Isse `data/mandi-snapshot.json` file banegi. Use GitHub repo ke `data` folder mein upload karein.
+3. Render apne aap dobara deploy karega. Ab Render par mandi mein asli data (us tareekh ke saath) dikhega, upar peela banner "pichhla mila hua asli data" ke saath.
+Snapshot mein sirf asli sarkari records hote hain, kuch banaya hua nahi. Din mein jab data.gov.in chalega to naya data pehle dikhega.
+Behtar hai ki snapshot shaam (3-6 baje) ko banayein, jab zyada mandiyon ka data aa chuka ho. Demo se pehle ek baar dobara bana lein.
+
+# Gemini "high demand" error
+Yeh Google ki taraf se kuch der ki bheed hai. Naye code mein server khud 3 baar dobara koshish karta hai, phir doosre model (gemini-3.5-flash) par jata hai.
